@@ -10,7 +10,7 @@
 //    5. The closing engine (graceful -> optional force)
 //    6. Tray icon, notifications, auto-start
 //    7. Hotkey registration + hotkey recorder
-//    8. Settings window UI (controls, dark mode, app picker)
+//    8. Settings window UI (cards, owner-drawn controls, dark mode, app picker)
 //    9. Window procedure + WinMain
 // =============================================================================
 
@@ -46,6 +46,8 @@
 #include <thread>
 #include <vector>
 
+#include "resource.h"      // IDI_APPICON
+
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -55,8 +57,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "version.lib")
-// Enables the modern (v6) common controls look
-#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+// (comctl32 v6 look + DPI awareness come from app.manifest, embedded by app.rc)
 #endif
 
 // =============================================================================
@@ -90,10 +91,15 @@ static const wchar_t* kCritical[] = {
     L"egui.exe", L"sophosui.exe", L"savservice.exe",
 };
 
-// Dark / light palette
+// Dark / light palette (defined in section 8)
 static COLORREF ColBg();
+static COLORREF ColCard();
+static COLORREF ColChip();
 static COLORREF ColCtrl();
+static COLORREF ColBorder();
 static COLORREF ColText();
+static COLORREF ColMuted();
+static COLORREF ColAccent();
 
 // =============================================================================
 // 2. UTILITIES
@@ -500,9 +506,9 @@ static void CloseWorker(std::vector<std::wstring> targets, bool force, int timeo
 static HINSTANCE g_hInst;
 static HWND g_hwnd;
 static int g_dpi = 96;
-static HFONT g_font, g_fontBig, g_fontBold;
-static HBRUSH g_brBg, g_brCtrl;
-static HICON g_icoBig, g_icoSmall;
+static HFONT g_font, g_fontBig, g_fontBold, g_fontTitle, g_fontCap;
+static HBRUSH g_brBg, g_brCard, g_brCtrl;
+static HICON g_icoBig, g_icoSmall, g_icoHdr;
 static UINT g_wmTaskbar;
 static bool g_recording = false, g_populating = false, g_initUI = false, g_confirming = false;
 static int g_statusKind = 0;   // 0 normal, 1 ok (green), 2 warning (red)
@@ -515,11 +521,18 @@ enum {
     IDC_MANUAL_REMOVE, IDC_PROT_LIST, IDC_PROT_EDIT, IDC_PROT_ADD, IDC_PROT_REMOVE,
     ID_TRAY_OPEN = 2001, ID_TRAY_CLOSE, ID_TRAY_QUIT, HK_ID = 1
 };
-static HWND hHotkey, hRecord, hStatus, hRadioAll, hRadioSel, hChkConfirm, hChkForce, hTimeout,
+static HWND hRecord, hStatus, hRadioAll, hRadioSel, hChkConfirm, hChkForce, hTimeout,
             hChkAuto, hChkDark, hList, hManualEdit, hProtList, hProtEdit, hTimeoutLbl;
-static std::vector<HWND> g_push, g_checks, g_edits;
+static std::vector<HWND> g_edits;          // edit boxes (themed in dark mode)
+static std::vector<HWND> g_obtns;          // owner-drawn buttons / check boxes / radios
+static std::map<HWND, int> g_labelKind;    // static labels: 0 normal, 1 section header (accent), 2 muted
+static HWND g_hoverBtn = nullptr;          // button currently under the mouse
+struct Card { int x, y, w, h; };           // rounded panels, in 96-DPI design units
+static std::vector<Card> g_cards;
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
+// The "keycap" box that shows the current hotkey (design units: x36 y122 w348 h40)
+static RECT ChipRect() { RECT r = { S(36), S(122), S(36 + 348), S(122 + 40) }; return r; }
 
 // =============================================================================
 // 6. TRAY, NOTIFICATIONS, AUTOSTART
@@ -620,8 +633,9 @@ static void SetStatus(const std::wstring& t, int kind) {
     SetWindowTextW(hStatus, t.c_str());
     InvalidateRect(hStatus, nullptr, TRUE);
 }
-static void UpdateHotkeyText() {
-    SetWindowTextW(hHotkey, (L" " + FormatHotkey(g_cfg.mods, g_cfg.vk)).c_str());
+static void UpdateHotkeyText() {                 // repaint the keycap box + refresh the tray tooltip
+    RECT r = ChipRect();
+    InvalidateRect(g_hwnd, &r, FALSE);
     UpdateTrayTip();
 }
 static bool RegisterCurrentHotkey() {
@@ -657,6 +671,7 @@ static void StopRecording() {
     if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
     g_recording = false;
     SetWindowTextW(hRecord, L"Record hotkey");
+    UpdateHotkeyText();
 }
 static void StartRecording() {
     if (g_recording) return;
@@ -665,6 +680,7 @@ static void StartRecording() {
     if (!g_hook) { RegisterCurrentHotkey(); SetStatus(L"Could not start recording.", 2); return; }
     g_recording = true;
     SetWindowTextW(hRecord, L"Press combo... (Esc cancels)");
+    UpdateHotkeyText();
     SetStatus(L"Listening... hold Ctrl / Alt / Shift / Win and press a key.", 0);
 }
 static void CancelRecording() {
@@ -700,9 +716,22 @@ static void OnRecorded(UINT vk, UINT mods) {
 // =============================================================================
 // 8. SETTINGS WINDOW UI
 // =============================================================================
-static COLORREF ColBg()   { return g_cfg.dark ? RGB(31, 31, 31) : RGB(243, 243, 243); }
-static COLORREF ColCtrl() { return g_cfg.dark ? RGB(45, 45, 45) : RGB(255, 255, 255); }
-static COLORREF ColText() { return g_cfg.dark ? RGB(235, 235, 235) : RGB(20, 20, 20); }
+// Colour palette. Dark theme = near-black cards with a neon-red accent (matches the icon).
+// Tweak these numbers to re-skin the whole app.
+static COLORREF Mix(COLORREF a, COLORREF b, int pctB) {      // blend a->b, pctB = 0..100
+    int r = GetRValue(a) + (GetRValue(b) - GetRValue(a)) * pctB / 100;
+    int g = GetGValue(a) + (GetGValue(b) - GetGValue(a)) * pctB / 100;
+    int bl = GetBValue(a) + (GetBValue(b) - GetBValue(a)) * pctB / 100;
+    return RGB(r, g, bl);
+}
+static COLORREF ColBg()     { return g_cfg.dark ? RGB(13, 13, 16)    : RGB(238, 239, 243); }  // window
+static COLORREF ColCard()   { return g_cfg.dark ? RGB(23, 23, 28)    : RGB(255, 255, 255); }  // panels / header
+static COLORREF ColChip()   { return g_cfg.dark ? RGB(10, 10, 12)    : RGB(244, 244, 247); }  // hotkey box
+static COLORREF ColCtrl()   { return g_cfg.dark ? RGB(33, 33, 40)    : RGB(255, 255, 255); }  // edits, lists, buttons
+static COLORREF ColBorder() { return g_cfg.dark ? RGB(54, 54, 64)    : RGB(214, 215, 222); }
+static COLORREF ColText()   { return g_cfg.dark ? RGB(238, 238, 241) : RGB(26, 26, 30); }
+static COLORREF ColMuted()  { return g_cfg.dark ? RGB(142, 142, 154) : RGB(110, 110, 122); }
+static COLORREF ColAccent() { return g_cfg.dark ? RGB(255, 52, 52)   : RGB(214, 32, 32); }    // neon red
 
 static HFONT MakeFont(int pt, bool bold) {
     return CreateFontW(-MulDiv(pt, g_dpi, 72), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0,
@@ -877,25 +906,221 @@ static void ProtRemove() {
     SaveConfig(); FillProtList();
 }
 
+// ---- Owner-drawn controls (buttons, check boxes, radios) --------------------
+static void FillRectColor(HDC dc, const RECT& r, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+static void RoundBox(HDC dc, const RECT& r, int rad, COLORREF fill, COLORREF border) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, rad * 2, rad * 2);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+// Subclass used only to track mouse hover (for the hover highlight + hand cursor)
+static LRESULT CALLBACK BtnSubclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (m) {
+    case WM_MOUSEMOVE:
+        if (g_hoverBtn != h) {
+            HWND old = g_hoverBtn;
+            g_hoverBtn = h;
+            TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&t);
+            InvalidateRect(h, nullptr, FALSE);
+            if (old) InvalidateRect(old, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (g_hoverBtn == h) { g_hoverBtn = nullptr; InvalidateRect(h, nullptr, FALSE); }
+        break;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, BtnSubclass, 1);
+        break;
+    }
+    return DefSubclassProc(h, m, wp, lp);
+}
+
+static void DrawOwnerButton(const DRAWITEMSTRUCT* d) {
+    HDC dc = d->hDC;
+    RECT rc = d->rcItem;
+    int id = (int)d->CtlID;
+    bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    bool focus = (d->itemState & ODS_FOCUS) != 0 && !(d->itemState & ODS_NOFOCUSRECT);
+    bool hot = (g_hoverBtn == d->hwndItem);
+    wchar_t txt[160] = {};
+    GetWindowTextW(d->hwndItem, txt, 160);
+    FillRectColor(dc, rc, ColCard());            // erase to the card colour (rounded corners sit on it)
+    SetBkMode(dc, TRANSPARENT);
+
+    bool isRadio = id == IDC_RADIO_ALL || id == IDC_RADIO_SEL;
+    bool isCheck = id == IDC_CHK_CONFIRM || id == IDC_CHK_FORCE || id == IDC_CHK_AUTO || id == IDC_CHK_DARK;
+    if (isRadio || isCheck) {
+        // The state lives in g_cfg (these buttons don't store their own check state)
+        bool on = (id == IDC_RADIO_ALL) ? g_cfg.mode == 0 :
+                  (id == IDC_RADIO_SEL) ? g_cfg.mode == 1 :
+                  (id == IDC_CHK_CONFIRM) ? g_cfg.confirm :
+                  (id == IDC_CHK_FORCE) ? g_cfg.force :
+                  (id == IDC_CHK_AUTO) ? g_cfg.autostart : g_cfg.dark;
+        int box = S(18), cy = (rc.top + rc.bottom) / 2;
+        RECT b = { rc.left + S(1), cy - box / 2, rc.left + S(1) + box, cy - box / 2 + box };
+        if (isCheck) {
+            RoundBox(dc, b, S(5), on ? ColAccent() : ColCtrl(), (on || hot) ? ColAccent() : ColBorder());
+            if (on) {                                         // white tick
+                HPEN pen = CreatePen(PS_SOLID, std::max(2, S(2)), RGB(255, 255, 255));
+                HGDIOBJ op = SelectObject(dc, pen);
+                MoveToEx(dc, b.left + box * 24 / 100, b.top + box * 52 / 100, nullptr);
+                LineTo(dc, b.left + box * 43 / 100, b.top + box * 70 / 100);
+                LineTo(dc, b.left + box * 77 / 100, b.top + box * 32 / 100);
+                SelectObject(dc, op);
+                DeleteObject(pen);
+            }
+        } else {
+            HBRUSH br = CreateSolidBrush(ColCtrl());
+            HPEN pen = CreatePen(PS_SOLID, on ? std::max(2, S(2)) : 1, (on || hot) ? ColAccent() : ColBorder());
+            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+            Ellipse(dc, b.left, b.top, b.right, b.bottom);
+            SelectObject(dc, ob); SelectObject(dc, op);
+            DeleteObject(br); DeleteObject(pen);
+            if (on) {                                         // inner dot
+                HBRUSH dot = CreateSolidBrush(ColAccent());
+                HPEN np = (HPEN)GetStockObject(NULL_PEN);
+                ob = SelectObject(dc, dot); op = SelectObject(dc, np);
+                int m = box * 30 / 100;
+                Ellipse(dc, b.left + m, b.top + m, b.right - m + 1, b.bottom - m + 1);
+                SelectObject(dc, ob); SelectObject(dc, op);
+                DeleteObject(dot);
+            }
+        }
+        RECT tr = { b.right + S(10), rc.top, rc.right, rc.bottom };
+        SelectObject(dc, g_font);
+        SetTextColor(dc, ColText());
+        DrawTextW(dc, txt, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        if (focus) { RECT fr = tr; fr.top = cy - S(10); fr.bottom = cy + S(10); fr.right = std::min(fr.right, fr.left + S(330)); DrawFocusRect(dc, &fr); }
+        return;
+    }
+
+    // ---- push buttons ----
+    bool primary = (id == IDC_CLOSE_NOW);        // big red "Close apps now"
+    bool rec = (id == IDC_RECORD);
+    bool accentFill = primary || (rec && g_recording);
+    COLORREF fill, border, fg;
+    if (accentFill) {
+        fill = pressed ? Mix(ColAccent(), RGB(0, 0, 0), 25) : hot ? Mix(ColAccent(), RGB(255, 255, 255), 15) : ColAccent();
+        border = fill;
+        fg = RGB(255, 255, 255);
+    } else {
+        COLORREF base = ColCtrl();
+        fill = pressed ? Mix(base, ColBg(), 50) : hot ? Mix(base, ColText(), 8) : base;
+        border = (hot || rec) ? ColAccent() : ColBorder();
+        fg = ColText();
+    }
+    RoundBox(dc, rc, S(8), fill, border);
+    SelectObject(dc, (primary || rec) ? g_fontBold : g_font);
+    SetTextColor(dc, fg);
+    RECT tr = rc;
+    if (pressed) OffsetRect(&tr, 0, 1);
+    DrawTextW(dc, txt, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+    if (focus) { RECT fr = rc; InflateRect(&fr, -S(4), -S(4)); DrawFocusRect(dc, &fr); }
+}
+
+// ---- Main window painting (header, cards, hotkey keycaps) --------------------
+static void PaintMain(HDC dc, const RECT& cl) {
+    FillRectColor(dc, cl, ColBg());
+    int W = cl.right;
+    SetBkMode(dc, TRANSPARENT);
+
+    // Header band + neon line that fades to the right
+    RECT hd = { 0, 0, W, S(76) };
+    FillRectColor(dc, hd, ColCard());
+    for (int x = 0; x < W; x += 2) {
+        int pct = x * 100 / W;
+        RECT ln = { x, S(76), x + 2, S(76) + std::max(2, S(2)) };
+        FillRectColor(dc, ln, Mix(ColAccent(), ColBg(), pct * pct / 100));
+    }
+    if (g_icoHdr) DrawIconEx(dc, S(20), S(12), g_icoHdr, S(52), S(52), 0, nullptr, DI_NORMAL);
+    SelectObject(dc, g_fontTitle);
+    SetTextColor(dc, ColText());
+    RECT t1 = { S(86), S(12), W, S(44) };
+    DrawTextW(dc, L"Hotkey Closer", -1, &t1, DT_SINGLELINE | DT_LEFT | DT_TOP);
+    SelectObject(dc, g_font);
+    SetTextColor(dc, ColMuted());
+    RECT t2 = { S(88), S(46), W, S(68) };
+    DrawTextW(dc, L"Close your apps with one global hotkey", -1, &t2, DT_SINGLELINE | DT_LEFT | DT_TOP);
+    RECT t3 = { 0, S(28), W - S(22), S(56) };
+    DrawTextW(dc, L"Changes are saved automatically", -1, &t3, DT_SINGLELINE | DT_RIGHT | DT_TOP);
+
+    // Cards
+    for (auto& c : g_cards) {
+        RECT r = { S(c.x), S(c.y), S(c.x + c.w), S(c.y + c.h) };
+        RoundBox(dc, r, S(12), ColCard(), ColBorder());
+    }
+
+    // Hotkey keycaps:  [Ctrl] + [Alt] + [Q]
+    RECT chip = ChipRect();
+    RoundBox(dc, chip, S(8), ColChip(), g_recording ? ColAccent() : ColBorder());
+    if (g_recording) {
+        SelectObject(dc, g_fontBold);
+        SetTextColor(dc, ColMuted());
+        RECT tr = chip; tr.left += S(14);
+        DrawTextW(dc, L"Listening for your key combo...", -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        return;
+    }
+    std::vector<std::wstring> parts;
+    if (g_cfg.mods & MOD_CONTROL) parts.push_back(L"Ctrl");
+    if (g_cfg.mods & MOD_ALT)     parts.push_back(L"Alt");
+    if (g_cfg.mods & MOD_SHIFT)   parts.push_back(L"Shift");
+    if (g_cfg.mods & MOD_WIN)     parts.push_back(L"Win");
+    parts.push_back(KeyName(g_cfg.vk));
+    int capH = (chip.bottom - chip.top) - S(12), capY = chip.top + S(6), x = chip.left + S(10);
+    for (size_t i = 0; i < parts.size(); i++) {
+        SelectObject(dc, g_fontCap);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, parts[i].c_str(), (int)parts[i].size(), &sz);
+        int w = std::max((int)sz.cx + S(22), capH);
+        RECT cap = { x, capY, x + w, capY + capH };
+        RoundBox(dc, cap, S(6), Mix(ColCard(), ColText(), 10), ColAccent());
+        SetTextColor(dc, ColText());
+        DrawTextW(dc, parts[i].c_str(), -1, &cap, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        x += w;
+        if (i + 1 < parts.size()) {
+            SelectObject(dc, g_fontBold);
+            SetTextColor(dc, ColMuted());
+            RECT pr = { x, capY, x + S(22), capY + capH };
+            DrawTextW(dc, L"+", -1, &pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            x += S(22);
+        }
+    }
+}
+
 // ---- Theme (dark / light) --------------------------------------------------
 static void ApplyTheme() {
     bool d = g_cfg.dark;
-    HBRUSH nb = CreateSolidBrush(ColBg()), nc = CreateSolidBrush(ColCtrl());
-    HBRUSH ob = g_brBg, oc = g_brCtrl;
-    g_brBg = nb; g_brCtrl = nc;
+    HBRUSH nb = CreateSolidBrush(ColBg()), nk = CreateSolidBrush(ColCard()), nc = CreateSolidBrush(ColCtrl());
+    HBRUSH ob = g_brBg, ok = g_brCard, oc = g_brCtrl;
+    g_brBg = nb; g_brCard = nk; g_brCtrl = nc;
     if (ob) DeleteObject(ob);
+    if (ok) DeleteObject(ok);
     if (oc) DeleteObject(oc);
 
     BOOL v = d ? TRUE : FALSE;                                // dark title bar (Win10 1809+ / Win11)
     DwmSetWindowAttribute(g_hwnd, 20, &v, sizeof(v));
     DwmSetWindowAttribute(g_hwnd, 19, &v, sizeof(v));
+    COLORREF cap = ColCard(), capTxt = ColText(), bord = ColBorder();   // Win11 only: title bar blends into header
+    DwmSetWindowAttribute(g_hwnd, 35, &cap, sizeof(cap));
+    DwmSetWindowAttribute(g_hwnd, 36, &capTxt, sizeof(capTxt));
+    DwmSetWindowAttribute(g_hwnd, 34, &bord, sizeof(bord));
 
-    for (HWND h : g_push)   SetWindowTheme(h, d ? L"DarkMode_Explorer" : nullptr, nullptr);
-    // Check/radio boxes ignore text colour when themed, so un-theme them in dark mode
-    for (HWND h : g_checks) SetWindowTheme(h, d ? L"" : nullptr, d ? L"" : nullptr);
-    for (HWND h : g_edits)  SetWindowTheme(h, d ? L"DarkMode_CFD" : nullptr, d ? L"Combobox" : nullptr);
+    for (HWND h : g_edits) SetWindowTheme(h, d ? L"DarkMode_CFD" : nullptr, d ? L"Combobox" : nullptr);
     SetWindowTheme(hProtList, d ? L"DarkMode_Explorer" : nullptr, nullptr);
-
     SetWindowTheme(hList, d ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     SetWindowTheme(ListView_GetHeader(hList), d ? L"DarkMode_ItemsView" : nullptr, nullptr);
     ListView_SetBkColor(hList, ColCtrl());
@@ -905,91 +1130,96 @@ static void ApplyTheme() {
     RedrawWindow(g_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
+// ---- Build all controls. Coordinates are 96-DPI "design units" (scaled by S()).
+//      Layout: header (0-76) | left column x20-400 | right column x420-920
 static void CreateUI() {
     HDC sdc = GetDC(nullptr);
     g_dpi = GetDeviceCaps(sdc, LOGPIXELSX);
     ReleaseDC(nullptr, sdc);
-    g_font = MakeFont(9, false); g_fontBig = MakeFont(18, true); g_fontBold = MakeFont(9, true);
+    g_font = MakeFont(9, false); g_fontBold = MakeFont(9, true); g_fontBig = MakeFont(18, true);
+    g_fontTitle = MakeFont(17, true); g_fontCap = MakeFont(11, true);
+    g_icoHdr = (HICON)LoadImageW(g_hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, S(52), S(52), LR_DEFAULTCOLOR);
+    if (!g_icoHdr) g_icoHdr = MakeAppIcon(S(52));
     g_initUI = true;
 
-    auto label = [&](const wchar_t* t, int x, int y, int w, int h, bool bold) {
-        HWND c = Mk(L"STATIC", t, SS_LEFT, x, y, w, h, -1);
-        if (bold) SendMessageW(c, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+    // Panels drawn by PaintMain()
+    g_cards = { {20, 88, 380, 160},     // hotkey
+                {20, 260, 380, 92},     // close mode
+                {20, 364, 380, 176},    // options
+                {420, 88, 500, 288},    // app picker
+                {420, 388, 500, 202} }; // protected apps
+
+    auto label = [&](const wchar_t* t, int x, int y, int w, int h, int kind) {
+        HWND c = Mk(L"STATIC", t, SS_LEFT | SS_NOPREFIX, x, y, w, h, -1);
+        if (kind == 1) SendMessageW(c, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        g_labelKind[c] = kind;
         return c;
     };
-    auto sep = [&](int x, int y, int w) { Mk(L"STATIC", L"", SS_ETCHEDHORZ, x, y, w, 2, -1); };
-    auto push = [&](const wchar_t* t, int x, int y, int w, int h, int id) {
-        HWND c = Mk(L"BUTTON", t, BS_PUSHBUTTON | WS_TABSTOP, x, y, w, h, id);
-        g_push.push_back(c); return c;
-    };
-    auto check = [&](const wchar_t* t, int x, int y, int w, int id, DWORD extra = 0) {
-        HWND c = Mk(L"BUTTON", t, extra | WS_TABSTOP, x, y, w, 22, id);
-        g_checks.push_back(c); return c;
+    auto obtn = [&](const wchar_t* t, int x, int y, int w, int h, int id) {
+        HWND c = Mk(L"BUTTON", t, BS_OWNERDRAW | WS_TABSTOP, x, y, w, h, id);
+        SetWindowSubclass(c, BtnSubclass, 1, 0);
+        g_obtns.push_back(c);
+        return c;
     };
     auto edit = [&](int x, int y, int w, int h, int id, DWORD extra = 0) {
         HWND c = Mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | extra, x, y, w, h, id, WS_EX_CLIENTEDGE);
-        g_edits.push_back(c); return c;
+        g_edits.push_back(c);
+        return c;
     };
 
-    // ----- LEFT COLUMN: hotkey, mode, options -----
-    label(L"HOTKEY", 20, 16, 380, 18, true);
-    hHotkey = Mk(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 20, 38, 380, 34, IDC_HOTKEY_TEXT);
-    SendMessageW(hHotkey, WM_SETFONT, (WPARAM)g_fontBig, TRUE);
-    hRecord = push(L"Record hotkey", 20, 78, 170, 30, IDC_RECORD);
-    hStatus = Mk(L"STATIC", L"", SS_LEFT, 20, 114, 380, 40, IDC_STATUS);
-    sep(20, 160, 380);
+    // ----- Hotkey card (the keycap box itself is painted in PaintMain) -----
+    label(L"HOTKEY", 36, 100, 348, 18, 1);
+    hRecord = obtn(L"Record hotkey", 36, 172, 170, 34, IDC_RECORD);
+    hStatus = Mk(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 36, 212, 348, 32, IDC_STATUS);
 
-    label(L"CLOSE MODE", 20, 168, 380, 18, true);
-    hRadioAll = check(L"Close all apps (except protected)", 20, 192, 380, IDC_RADIO_ALL, BS_AUTORADIOBUTTON | WS_GROUP);
-    hRadioSel = check(L"Close only selected apps", 20, 216, 380, IDC_RADIO_SEL, BS_AUTORADIOBUTTON);
-    sep(20, 248, 380);
+    // ----- Close mode card -----
+    label(L"CLOSE MODE", 36, 272, 348, 18, 1);
+    hRadioAll = obtn(L"Close all apps (except protected)", 36, 296, 348, 24, IDC_RADIO_ALL);
+    hRadioSel = obtn(L"Close only selected apps", 36, 322, 348, 24, IDC_RADIO_SEL);
 
-    label(L"OPTIONS", 20, 256, 380, 18, true);
-    hChkConfirm = check(L"Ask for confirmation before closing", 20, 280, 380, IDC_CHK_CONFIRM, BS_AUTOCHECKBOX);
-    hChkForce   = check(L"Force-close apps that don't exit in time", 20, 304, 380, IDC_CHK_FORCE, BS_AUTOCHECKBOX);
-    hTimeoutLbl = label(L"Wait before force-closing (seconds):", 42, 332, 230, 20, false);
-    hTimeout    = edit(276, 329, 60, 24, IDC_TIMEOUT, ES_NUMBER | ES_CENTER);
-    hChkAuto = check(L"Start with Windows (minimized to tray)", 20, 360, 380, IDC_CHK_AUTO, BS_AUTOCHECKBOX);
-    hChkDark = check(L"Dark mode", 20, 384, 380, IDC_CHK_DARK, BS_AUTOCHECKBOX);
-    sep(20, 418, 380);
+    // ----- Options card -----
+    label(L"OPTIONS", 36, 376, 348, 18, 1);
+    hChkConfirm = obtn(L"Ask for confirmation before closing", 36, 400, 348, 24, IDC_CHK_CONFIRM);
+    hChkForce   = obtn(L"Force-close apps that don't exit in time", 36, 426, 348, 24, IDC_CHK_FORCE);
+    hTimeoutLbl = label(L"Wait before force-closing (seconds):", 62, 456, 222, 20, 0);
+    hTimeout    = edit(290, 453, 60, 24, IDC_TIMEOUT, ES_NUMBER | ES_CENTER);
+    hChkAuto = obtn(L"Start with Windows (minimized to tray)", 36, 484, 348, 24, IDC_CHK_AUTO);
+    hChkDark = obtn(L"Dark mode", 36, 510, 348, 24, IDC_CHK_DARK);
 
-    push(L"Close apps now", 20, 430, 190, 34, IDC_CLOSE_NOW);
-    push(L"Hide to tray", 214, 430, 186, 34, IDC_HIDE);
-    label(L"Settings are saved automatically.", 20, 474, 380, 18, false);
+    // ----- Bottom-left action buttons -----
+    obtn(L"Close apps now", 20, 552, 190, 40, IDC_CLOSE_NOW);
+    obtn(L"Hide to tray", 220, 552, 180, 40, IDC_HIDE);
 
-    // ----- RIGHT COLUMN: app picker + protected apps -----
-    label(L"APP PICKER  (used in \"Close only selected apps\" mode)", 430, 16, 470, 18, true);
+    // ----- App picker card -----
+    label(L"APP PICKER", 436, 100, 90, 18, 1);
+    label(L"Used in \"Close only selected apps\" mode", 526, 101, 378, 18, 2);
     hList = Mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,
-               430, 38, 470, 212, IDC_APPLIST);
+               436, 124, 468, 200, IDC_APPLIST);
     ListView_SetExtendedListViewStyle(hList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     const wchar_t* cols[] = { L"App", L"Process", L"Status" };
-    int widths[] = { 210, 150, 80 };
+    int widths[] = { 205, 150, 95 };
     for (int i = 0; i < 3; i++) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.pszText = (LPWSTR)cols[i]; c.cx = S(widths[i]);
         ListView_InsertColumn(hList, i, &c);
     }
-    push(L"Refresh", 430, 258, 80, 28, IDC_REFRESH);
-    hManualEdit = edit(518, 259, 196, 26, IDC_MANUAL_EDIT);
+    obtn(L"Refresh", 436, 334, 80, 30, IDC_REFRESH);
+    hManualEdit = edit(524, 335, 190, 28, IDC_MANUAL_EDIT);
     SendMessageW(hManualEdit, EM_SETCUEBANNER, FALSE, (LPARAM)L"add by name, e.g. chrome.exe");
-    push(L"Add", 720, 258, 58, 28, IDC_MANUAL_ADD);
-    push(L"Remove entry", 784, 258, 116, 28, IDC_MANUAL_REMOVE);
-    sep(430, 298, 470);
+    obtn(L"Add", 722, 334, 56, 30, IDC_MANUAL_ADD);
+    obtn(L"Remove entry", 786, 334, 118, 30, IDC_MANUAL_REMOVE);
 
-    label(L"PROTECTED APPS  (never closed in \"Close all\" mode)", 430, 306, 470, 18, true);
-    hProtList = Mk(L"LISTBOX", L"", LBS_NOTIFY | WS_VSCROLL | WS_TABSTOP, 430, 330, 270, 112, IDC_PROT_LIST, WS_EX_CLIENTEDGE);
-    hProtEdit = edit(708, 330, 192, 26, IDC_PROT_EDIT);
+    // ----- Protected apps card -----
+    label(L"PROTECTED APPS", 436, 400, 130, 18, 1);
+    label(L"Never closed in \"Close all\" mode", 570, 401, 334, 18, 2);
+    hProtList = Mk(L"LISTBOX", L"", LBS_NOTIFY | WS_VSCROLL | WS_TABSTOP, 436, 424, 270, 112, IDC_PROT_LIST, WS_EX_CLIENTEDGE);
+    hProtEdit = edit(716, 424, 188, 28, IDC_PROT_EDIT);
     SendMessageW(hProtEdit, EM_SETCUEBANNER, FALSE, (LPARAM)L"e.g. discord.exe");
-    push(L"Add to protected", 708, 362, 192, 28, IDC_PROT_ADD);
-    push(L"Remove selected", 708, 396, 192, 28, IDC_PROT_REMOVE);
+    obtn(L"Add to protected", 716, 458, 188, 30, IDC_PROT_ADD);
+    obtn(L"Remove selected", 716, 494, 188, 30, IDC_PROT_REMOVE);
     label(L"Always protected (built in): explorer, Task Manager, system services, Windows "
-          L"Security / common antivirus, and this app.", 430, 452, 470, 40, false);
+          L"Security / common antivirus, and this app.", 436, 544, 468, 36, 2);
 
     // ----- initial values -----
-    SendMessageW(g_cfg.mode == 0 ? hRadioAll : hRadioSel, BM_SETCHECK, BST_CHECKED, 0);
-    SendMessageW(hChkConfirm, BM_SETCHECK, g_cfg.confirm ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(hChkForce, BM_SETCHECK, g_cfg.force ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(hChkAuto, BM_SETCHECK, g_cfg.autostart ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(hChkDark, BM_SETCHECK, g_cfg.dark ? BST_CHECKED : BST_UNCHECKED, 0);
     SetWindowTextW(hTimeout, std::to_wstring(g_cfg.timeoutSec).c_str());
     EnableWindow(hTimeout, g_cfg.force);
     EnableWindow(hTimeoutLbl, g_cfg.force);
@@ -1003,7 +1233,6 @@ static void ShowSettings() {
     SetForegroundWindow(g_hwnd);
     RefreshAppList();
 }
-static bool Checked(HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; }
 
 // =============================================================================
 // 9. WINDOW PROCEDURE + WinMain
@@ -1036,22 +1265,44 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetStatus(L"Hotkey active. It works even when this window is hidden.", 1);
         return 0;
 
-    case WM_ERASEBKGND: {
-        RECT rc; GetClientRect(hwnd, &rc);
-        FillRect((HDC)wp, &rc, g_brBg);
+    case WM_ERASEBKGND:     // everything is painted in WM_PAINT (double-buffered, no flicker)
         return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        PaintMain(mem, rc);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
     }
+    case WM_DRAWITEM:       // owner-drawn buttons / check boxes / radios
+        DrawOwnerButton((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
+        HWND c = (HWND)lp;
         COLORREF fg = ColText();
-        if ((HWND)lp == hStatus) {
+        auto k = g_labelKind.find(c);
+        if (k != g_labelKind.end()) {
+            if (k->second == 1) fg = ColAccent();        // section titles
+            else if (k->second == 2) fg = ColMuted();    // hints
+        }
+        if (c == hStatus) {
             if (g_statusKind == 1) fg = g_cfg.dark ? RGB(110, 210, 140) : RGB(20, 130, 60);
             else if (g_statusKind == 2) fg = g_cfg.dark ? RGB(255, 120, 120) : RGB(190, 30, 30);
         }
+        if (!IsWindowEnabled(c)) fg = ColMuted();
         SetTextColor(dc, fg);
-        SetBkColor(dc, ColBg());
+        SetBkColor(dc, ColCard());
         SetBkMode(dc, OPAQUE);
-        return (LRESULT)g_brBg;
+        return (LRESULT)g_brCard;
     }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
@@ -1069,14 +1320,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case IDC_RADIO_ALL:
         case IDC_RADIO_SEL:
-            if (code == BN_CLICKED) { g_cfg.mode = (id == IDC_RADIO_SEL) ? 1 : 0; SaveConfig(); }
+            if (code == BN_CLICKED) { g_cfg.mode = (id == IDC_RADIO_SEL) ? 1 : 0; SaveConfig(); InvalidateRect(hRadioAll, nullptr, FALSE); InvalidateRect(hRadioSel, nullptr, FALSE); }
             break;
         case IDC_CHK_CONFIRM:
-            if (code == BN_CLICKED) { g_cfg.confirm = Checked(hChkConfirm); SaveConfig(); }
+            if (code == BN_CLICKED) { g_cfg.confirm = !g_cfg.confirm; SaveConfig(); InvalidateRect(hChkConfirm, nullptr, FALSE); }
             break;
         case IDC_CHK_FORCE:
             if (code == BN_CLICKED) {
-                g_cfg.force = Checked(hChkForce);
+                g_cfg.force = !g_cfg.force; InvalidateRect(hChkForce, nullptr, FALSE);
                 EnableWindow(hTimeout, g_cfg.force);
                 EnableWindow(hTimeoutLbl, g_cfg.force);
                 SaveConfig();
@@ -1096,10 +1347,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case IDC_CHK_AUTO:
-            if (code == BN_CLICKED) { g_cfg.autostart = Checked(hChkAuto); SetAutostart(g_cfg.autostart); SaveConfig(); }
+            if (code == BN_CLICKED) { g_cfg.autostart = !g_cfg.autostart; SetAutostart(g_cfg.autostart); SaveConfig(); InvalidateRect(hChkAuto, nullptr, FALSE); }
             break;
         case IDC_CHK_DARK:
-            if (code == BN_CLICKED) { g_cfg.dark = Checked(hChkDark); SaveConfig(); ApplyTheme(); }
+            if (code == BN_CLICKED) { g_cfg.dark = !g_cfg.dark; SaveConfig(); ApplyTheme(); }
             break;
         case IDC_REFRESH:       RefreshAppList(); break;
         case IDC_MANUAL_ADD:    AddManual(); break;
@@ -1201,8 +1452,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (g_cfg.autostart) SetAutostart(true);     // refresh the stored path in case the exe moved
     g_wmTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
 
-    g_icoBig   = MakeAppIcon(32);
-    g_icoSmall = MakeAppIcon(GetSystemMetrics(SM_CXSMICON));
+    // Icons come from icon.ico (embedded by app.rc); fall back to a drawn icon if loading fails
+    g_icoBig   = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    g_icoSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!g_icoBig)   g_icoBig = MakeAppIcon(32);
+    if (!g_icoSmall) g_icoSmall = MakeAppIcon(GetSystemMetrics(SM_CXSMICON));
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1214,12 +1470,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.hIconSm = g_icoSmall;
     RegisterClassExW(&wc);
 
-    // Fixed-size window; client area = 920 x 510 design units, scaled for DPI
+    // Fixed-size window; client area = 940 x 606 design units, scaled for DPI
     HDC sdc = GetDC(nullptr);
     int dpi = GetDeviceCaps(sdc, LOGPIXELSX);
     ReleaseDC(nullptr, sdc);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc = { 0, 0, MulDiv(920, dpi, 96), MulDiv(510, dpi, 96) };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT rc = { 0, 0, MulDiv(940, dpi, 96), MulDiv(606, dpi, 96) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
